@@ -28,10 +28,10 @@ fn run(src: &Source, q: &Queue, stop: &AtomicBool) -> Result<(), Box<dyn std::er
     let capture = client.get_audiocaptureclient()?;
     client.start_stream()?;
     while !stop.load(Relaxed) {
-        let _ = event.wait_for_event(100); // timeout = sedang hening
+        let _ = event.wait_for_event(100); // timeout = silence
         let mut q = q.lock().unwrap();
         capture.read_from_device_to_deque(&mut q)?;
-        let extra = q.len().saturating_sub(192_000); // maks 1 detik
+        let extra = q.len().saturating_sub(192_000); // max 1 second
         q.drain(..extra);
     }
     client.stop_stream()?;
@@ -42,7 +42,7 @@ pub fn spawn(src: Source, stop: Arc<AtomicBool>, status: Arc<Mutex<String>>) -> 
     let q: Queue = Default::default();
     let out = q.clone();
     std::thread::spawn(move || {
-        if let Err(e) = run(&src, &q, &stop) { *status.lock().unwrap() = format!("Audio gagal: {e}"); }
+        if let Err(e) = run(&src, &q, &stop) { *status.lock().unwrap() = format!("Audio failed: {e}"); }
     });
     out
 }

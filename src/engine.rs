@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::{core::HSTRING, Foundation::TimeSpan, Media::Editing::*, Storage::*};
-use windows_capture::{capture::*, encoder::*, frame::Frame, graphics_capture_api::InternalCaptureControl, monitor::Monitor, settings::*};
+pub use windows_capture::capture::CaptureControl;
+use windows_capture::{capture::{Context, GraphicsCaptureApiHandler}, encoder::*, frame::Frame, graphics_capture_api::InternalCaptureControl, monitor::Monitor, settings::*};
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const SEGMENT: Duration = Duration::from_secs(10);
@@ -15,6 +16,9 @@ pub struct Shared {
     pub seconds: AtomicU32,
     pub clip: AtomicBool,
     pub record: AtomicBool,
+    pub running: AtomicBool,
+    pub busy: AtomicBool,
+    pub frames: AtomicU32,
     pub queues: Mutex<Vec<Queue>>,
 }
 
@@ -49,7 +53,7 @@ impl Recorder {
             e.finish()?;
             self.done.push(self.dir.join(format!("{}.mp4", self.index)));
         }
-        // buang segmen lama, kecuali sedang merekam penuh
+        // drop old segments unless fully recording
         let keep = (MAX_SECONDS as u64 / SEGMENT.as_secs()) as usize + 2;
         while self.rec_from.is_none() && self.done.len() > keep {
             let _ = std::fs::remove_file(self.done.remove(0));
@@ -57,9 +61,9 @@ impl Recorder {
         Ok(())
     }
 
-    // gabungkan file; seconds = None berarti semuanya
+    // join files; seconds = None means all
     fn export(&self, files: Vec<PathBuf>, seconds: Option<u32>) {
-        // salin dulu supaya tidak ikut terhapus saat digabung
+        // link first so pruning cannot delete them
         let tmp = self.dir.join(format!("export{}", self.index));
         let _ = std::fs::create_dir_all(&tmp);
         let copies: Vec<PathBuf> = files.iter().filter_map(|f| {
@@ -69,17 +73,17 @@ impl Recorder {
         }).collect();
         let status = self.shared.status.clone();
         std::thread::spawn(move || {
-            *status.lock().unwrap() = "Menyimpan...".into();
+            *status.lock().unwrap() = "Saving...".into();
             *status.lock().unwrap() = match stitch(&copies, seconds) {
-                Ok(name) => format!("Tersimpan di Videos\\Klip: {name}"),
-                Err(e) => format!("Gagal simpan: {e}"),
+                Ok(name) => format!("Saved to Videos\\Klip: {name}"),
+                Err(e) => format!("Save failed: {e}"),
             };
             let _ = std::fs::remove_dir_all(tmp);
         });
     }
 
     fn mix_audio(&mut self, timestamp: i64) -> Res<()> {
-        // 192000 byte/detik, ditahan 100 ms agar buffer sempat terisi
+        // 192000 bytes/s, held back 100 ms so the queue can fill
         let target = (self.clock.elapsed().saturating_sub(Duration::from_millis(100)).as_secs_f64() * 48000.0) as u64 * 4;
         let len = target.saturating_sub(self.sent) as usize;
         if len == 0 { return Ok(()) }
@@ -155,14 +159,16 @@ impl GraphicsCaptureApiHandler for Recorder {
             self.open()?;
         }
         let timestamp = frame.timespan().Duration;
+        self.mix_audio(timestamp)?;
+        self.shared.frames.fetch_add(1, Relaxed);
         if let Some(e) = self.encoder.as_mut() { e.send_frame(frame)?; }
-        self.mix_audio(timestamp)
+        Ok(())
     }
 }
 
 pub fn start(shared: Arc<Shared>) -> Res<CaptureControl<Recorder, Box<dyn std::error::Error + Send + Sync>>> {
     if !Path::new(r"C:\Windows\System32\nvEncodeAPI64.dll").exists() {
-        return Err("GPU/driver NVIDIA (NVENC) tidak ditemukan".into());
+        return Err("NVIDIA GPU/driver (NVENC) not found".into());
     }
     let monitor = Monitor::primary()?;
     let size = (monitor.width()?, monitor.height()?);
