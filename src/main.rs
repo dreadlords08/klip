@@ -47,7 +47,9 @@ fn segmented(ui: &mut egui::Ui, value: &mut bool, names: [&str; 2]) -> bool {
     let before = *value;
     ui.columns(2, |c| for (i, ui) in c.iter_mut().enumerate() {
         let on = *value == (i == 1);
-        if button(ui, names[i], ui.available_width(), on) { *value = i == 1; }
+        let text = RichText::new(names[i]).color(Color32::WHITE);
+        let b = egui::Button::new(text).fill(if on { ACCENT } else { tint(24) }).rounding(99.0);
+        if ui.add_sized([ui.available_width(), 34.0], b).clicked() { *value = i == 1; }
     });
     before != *value
 }
@@ -73,7 +75,7 @@ impl App {
         let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
         let logo = cc.egui_ctx.load_texture("logo", image, egui::TextureOptions::LINEAR);
 
-        let shared = Arc::new(engine::Shared { status: Default::default(), seconds: AtomicU32::new(30), rec_from: AtomicU64::new(u64::MAX) });
+        let shared = Arc::new(engine::Shared { status: Default::default(), seconds: AtomicU32::new(30), fps: AtomicU32::new(60), rec_from: AtomicU64::new(u64::MAX) });
         let hotkeys = GlobalHotKeyManager::new().ok();
         let key = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
         if !hotkeys.as_ref().is_some_and(|m| m.register(key).is_ok()) {
@@ -135,7 +137,7 @@ impl eframe::App for App {
                 ui.image((self.logo.id(), egui::vec2(28.0, 28.0)));
                 ui.label(RichText::new("Klip").size(20.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(" ✕ ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                    if ui.button(" × ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     if ui.button(" — ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
                 });
             });
@@ -155,8 +157,12 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if button(ui, if on { "Turn off buffer" } else { "Start buffer" }, 180.0, !on) { self.restart(ctx, !on); }
+                        // Record works on its own: it starts the buffer first when needed.
+                        if button(ui, if rec { "Stop and save" } else { "Record" }, 180.0, rec) {
+                            if !on { self.restart(ctx, true); }
+                            if self.session.as_ref().is_some_and(|s| s.recording_buffer) { engine::toggle_record(&self.shared); }
+                        }
                         ui.add_enabled_ui(on, |ui| {
-                            if button(ui, if rec { "Stop and save" } else { "Record" }, 180.0, rec) { engine::toggle_record(&self.shared); }
                             if button(ui, "Save clip", 180.0, on) { engine::save_clip(&self.shared); }
                         });
                     });
@@ -184,6 +190,14 @@ impl eframe::App for App {
                             }
                         });
                         card(ui, |ui| {
+                            ui.label("Frame rate");
+                            let mut fps = self.shared.fps.load(Relaxed);
+                            ui.horizontal(|ui| for n in [30, 60, 120] {
+                                if button(ui, &format!("{n} fps"), 72.0, fps == n) { fps = n; }
+                            });
+                            changed |= self.shared.fps.swap(fps, Relaxed) != fps;
+                        });
+                        card(ui, |ui| {
                             ui.checkbox(&mut self.mic_on, "Record microphone");
                             ui.add_enabled_ui(self.mic_on, |ui| {
                                 egui::ComboBox::from_id_salt("mic").width(ui.available_width()).truncate().selected_text(self.mic.clone())
@@ -207,7 +221,7 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 470.0]).with_resizable(false)
+        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 540.0]).with_resizable(false)
             .with_decorations(false).with_transparent(true)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("valid icon")),
         ..Default::default()

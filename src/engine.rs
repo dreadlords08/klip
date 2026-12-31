@@ -14,6 +14,7 @@ const NO_WINDOW: u32 = 0x0800_0000;
 pub struct Shared {
     pub status: Arc<Mutex<String>>,
     pub seconds: AtomicU32,
+    pub fps: AtomicU32,
     /// First segment of the running recording, or u64::MAX.
     pub rec_from: AtomicU64,
 }
@@ -59,17 +60,18 @@ impl Drop for Session {
 /// `sources` = None runs the preview only.
 pub fn start(window: Option<isize>, sources: Option<Vec<Source>>, shared: Arc<Shared>, ctx: eframe::egui::Context) -> Result<Session, String> {
     let target = window.map_or("monitor_idx=0".to_string(), |h| format!("hwnd={h}"));
-    let capture = format!("gfxcapture={target}:max_framerate=60:width=1920:height=1080:resize_mode=scale_aspect");
+    let fps = shared.fps.load(Relaxed);
+    let capture = format!("gfxcapture={target}:max_framerate={fps}:width=1920:height=1080:resize_mode=scale_aspect");
     let preview = format!("fps=15,hwdownload,format=bgra,scale={W}:{H},format=rgba[pv]");
     let mut c = ffmpeg();
     c.args(["-hide_banner", "-loglevel", "error"]);
     if sources.is_some() {
-        c.args(["-thread_queue_size", "1024", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
+        c.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
         let dir = temp("klip-buffer");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        c.arg("-filter_complex").arg(format!("{capture},fps=60,setpts=PTS-STARTPTS,split[v][p];[p]{preview}"));
-        c.args(["-map", "[v]", "-map", "0:a", "-c:v", "h264_nvenc", "-b:v", "20M", "-g", "60", "-forced-idr", "1",
+        c.arg("-filter_complex").arg(format!("{capture},fps={fps},setpts=PTS-STARTPTS,split[v][p];[p]{preview}"));
+        c.args(["-map", "[v]", "-map", "0:a", "-c:v", "h264_nvenc", "-b:v", "20M", "-g", &fps.to_string(), "-forced-idr", "1",
             "-c:a", "aac", "-b:a", "192k", "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts", "-reset_timestamps", "1"]);
         c.arg(dir.join("%08d.ts"));
     } else {
@@ -95,7 +97,7 @@ pub fn start(window: Option<isize>, sources: Option<Vec<Source>>, shared: Arc<Sh
         a.store(false, Relaxed);
         if !st.load(Relaxed) {
             let log = std::fs::read_to_string(temp("klip-ffmpeg.log")).unwrap_or_default();
-            sh.say(format!("Capture stopped. {}", log.lines().last().unwrap_or("The window may be closed.")));
+            sh.say(format!("Capture stopped. {}", log.lines().next().unwrap_or("The window may be closed.")));
         }
         ctx.request_repaint();
     });
