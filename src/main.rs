@@ -1,236 +1,205 @@
 #![windows_subsystem = "windows"]
 mod audio;
 mod engine;
-#[allow(dead_code)]
 mod glass;
+mod windows_list;
 
 use audio::Source;
 use eframe::egui::{self, Color32, FontFamily, RichText, Rounding, Stroke};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use global_hotkey::{hotkey::{Code, HotKey, Modifiers}, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{channel, Sender}, Arc};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::{atomic::{AtomicU32, AtomicU64, Ordering::Relaxed}, Arc};
+use windows_list::Window;
 
-// palette from FPS Pacer theme.rs
-const BLUE: Color32 = Color32::from_rgb(0, 102, 204);
-const SKY: Color32 = Color32::from_rgb(41, 151, 255);
-const INK: Color32 = Color32::from_rgb(29, 29, 31);
-const PAGE: Color32 = Color32::from_rgb(22, 22, 23);
-const MUTED: Color32 = Color32::from_rgb(160, 160, 166);
-
-fn hairline() -> Stroke { Stroke::new(1.0, Color32::from_white_alpha(20)) }
-fn bold(text: &str, size: f32) -> RichText { RichText::new(text).size(size).family(FontFamily::Name("bold".into())).color(Color32::WHITE) }
+const ACCENT: Color32 = Color32::from_rgb(234, 76, 111);
+const MUTED: Color32 = Color32::from_rgb(175, 170, 178);
 
 struct App {
-    logo: egui::TextureHandle,
     shared: Arc<engine::Shared>,
-    worker: Sender<Option<Vec<Source>>>,
-    seconds: u32,
+    session: Option<engine::Session>,
+    preview: Option<egui::TextureHandle>,
+    logo: egui::TextureHandle,
     per_app: bool,
-    app: Option<(u32, String)>,
-    apps: Vec<(u32, String)>,
+    window: Option<Window>,
+    windows: Vec<Window>,
     mic_on: bool,
     mic: String,
     mics: Vec<String>,
     _hotkeys: Option<GlobalHotKeyManager>,
 }
 
-fn apps() -> Vec<(u32, String)> {
-    let sys = sysinfo::System::new_all();
-    let mut list: Vec<(u32, String)> = sys.processes().iter().filter_map(|(pid, p)| {
-        let exe = p.exe()?;
-        if exe.starts_with(r"C:\Windows") { return None }
-        // parent process of each app only
-        let parent = p.parent().and_then(|id| sys.process(id));
-        if parent.is_some_and(|x| x.name() == p.name()) { return None }
-        Some((pid.as_u32(), p.name().to_string_lossy().into_owned()))
-    }).collect();
-    list.sort_by_key(|a| a.1.to_lowercase());
-    list
+fn tint(a: u8) -> Color32 { Color32::from_white_alpha(a) }
+
+fn card<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let r = egui::Frame::none().fill(tint(9)).stroke(Stroke::new(1.0, tint(18))).rounding(16.0).inner_margin(14.0)
+        .show(ui, |ui| { ui.set_width(ui.available_width()); body(ui) }).inner;
+    ui.add_space(8.0);
+    r
 }
 
-// filled pill that shrinks while pressed, as in FPS Pacer
-fn pill(ui: &mut egui::Ui, text: &str) -> bool {
-    let sense = if ui.is_enabled() { egui::Sense::click() } else { egui::Sense::hover() };
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(150.0, 36.0), sense);
-    let rect = if r.is_pointer_button_down_on() { egui::Rect::from_center_size(rect.center(), rect.size() * 0.95) } else { rect };
-    let fill = if !ui.is_enabled() { Color32::from_rgb(50, 50, 52) } else if r.hovered() { Color32::from_rgb(30, 120, 210) } else { BLUE };
-    ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), Color32::WHITE);
-    r.clicked()
+fn button(ui: &mut egui::Ui, text: &str, width: f32, primary: bool) -> bool {
+    let text = RichText::new(text).color(Color32::WHITE);
+    let b = egui::Button::new(text).fill(if primary { ACCENT } else { tint(24) }).rounding(99.0).min_size(egui::vec2(width, 38.0));
+    ui.add(b).clicked()
 }
 
-fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::none().fill(INK).stroke(hairline()).rounding(18.0).inner_margin(20.0).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(bold(title, 17.0));
-        ui.add_space(8.0);
-        body(ui);
+fn segmented(ui: &mut egui::Ui, value: &mut bool, names: [&str; 2]) -> bool {
+    let before = *value;
+    ui.columns(2, |c| for (i, ui) in c.iter_mut().enumerate() {
+        let on = *value == (i == 1);
+        if button(ui, names[i], ui.available_width(), on) { *value = i == 1; }
     });
-    ui.add_space(14.0);
+    before != *value
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let mut fonts = egui::FontDefinitions::default();
-        let fallback = fonts.families[&FontFamily::Proportional].clone();
-        for (name, family, data) in [
-            ("inter", FontFamily::Proportional, &include_bytes!("../assets/Inter-Regular.ttf")[..]),
-            ("inter-bold", FontFamily::Name("bold".into()), &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
-        ] {
-            fonts.font_data.insert(name.into(), egui::FontData::from_static(data));
-            let mut list = vec![name.to_string()];
-            list.extend(fallback.iter().cloned());
-            fonts.families.insert(family, list);
-        }
+        fonts.font_data.insert("inter".into(), egui::FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf")));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());
         cc.egui_ctx.set_fonts(fonts);
         let mut v = egui::Visuals::dark();
-        v.panel_fill = PAGE;
-        v.window_fill = Color32::from_rgb(39, 39, 41);
-        v.selection.bg_fill = BLUE;
-        v.selection.stroke = Stroke::new(1.5, SKY);
+        v.override_text_color = Some(Color32::from_rgb(242, 238, 242));
+        v.selection.bg_fill = ACCENT;
         v.slider_trailing_fill = true;
-        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] { w.rounding = Rounding::same(13.0); }
+        v.window_fill = Color32::from_rgb(36, 32, 38);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] { w.rounding = Rounding::same(10.0); }
         cc.egui_ctx.set_visuals(v);
-        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) { glass::round_corners(h.hwnd.get()); }
+        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+            glass::set_blur(h.hwnd.get(), true);
+            glass::round_corners(h.hwnd.get());
+        }
         let png = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("valid icon");
         let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
         let logo = cc.egui_ctx.load_texture("logo", image, egui::TextureOptions::LINEAR);
 
-        let shared = Arc::new(engine::Shared::default());
-        shared.seconds.store(30, Relaxed);
+        let shared = Arc::new(engine::Shared { status: Default::default(), seconds: AtomicU32::new(30), rec_from: AtomicU64::new(u64::MAX) });
         let hotkeys = GlobalHotKeyManager::new().ok();
         let key = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
         if !hotkeys.as_ref().is_some_and(|m| m.register(key).is_ok()) {
-            *shared.status.lock().unwrap() = "Hotkey Ctrl+Alt+S is used by another app".into();
+            shared.say("Ctrl+Alt+S is used by another app");
         }
+        // Saving happens here so the hotkey works while the window is minimized.
         let s = shared.clone();
         std::thread::spawn(move || {
             while let Ok(e) = GlobalHotKeyEvent::receiver().recv() {
-                if e.state == HotKeyState::Pressed { s.clip.store(true, Relaxed); }
+                if e.state == HotKeyState::Pressed { engine::save_clip(&s); }
             }
         });
         let mics = audio::microphones();
-        let worker = spawn_worker(shared.clone());
-        Self { logo, shared, worker, seconds: 30, per_app: false, app: None,
-            apps: apps(), mic_on: false, mic: mics.first().cloned().unwrap_or_default(), mics, _hotkeys: hotkeys }
+        let mut app = Self { shared, session: None, preview: None, logo, per_app: false, window: None,
+            windows: windows_list::list(), mic_on: false, mic: mics.first().cloned().unwrap_or_default(), mics, _hotkeys: hotkeys };
+        app.restart(&cc.egui_ctx, false);
+        app
     }
 
-    fn toggle(&mut self) {
-        if self.shared.running.load(Relaxed) {
-            self.shared.busy.store(true, Relaxed);
-            *self.shared.status.lock().unwrap() = "Stopping...".into();
-            let _ = self.worker.send(None);
-            return;
+    fn restart(&mut self, ctx: &egui::Context, buffer: bool) {
+        self.session = None;
+        self.preview = None;
+        self.shared.rec_from.store(u64::MAX, Relaxed);
+        let window = if self.per_app { self.window.as_ref() } else { None };
+        if self.per_app && window.is_none() { return }
+        let sources = buffer.then(|| {
+            let mut s = vec![window.map_or(Source::System, |w| Source::App(w.pid))];
+            if self.mic_on { s.push(Source::Mic(self.mic.clone())) }
+            s
+        });
+        match engine::start(window.map(|w| w.handle), sources, self.shared.clone(), ctx.clone()) {
+            Ok(s) => { self.session = Some(s); self.shared.say(if buffer { "Replay buffer on" } else { "Ready" }); }
+            Err(e) => self.shared.say(e),
         }
-        let mut sources = vec![];
-        if !self.per_app { sources.push(Source::System) }
-        else if let Some((pid, _)) = &self.app { sources.push(Source::App(*pid)) }
-        if self.mic_on { sources.push(Source::Mic(self.mic.clone())) }
-        self.shared.busy.store(true, Relaxed);
-        *self.shared.status.lock().unwrap() = "Starting...".into();
-        let _ = self.worker.send(Some(sources));
     }
-}
-
-// capture start/stop can block, so it never runs on the UI thread
-fn spawn_worker(shared: Arc<engine::Shared>) -> Sender<Option<Vec<Source>>> {
-    let (tx, rx) = channel::<Option<Vec<Source>>>();
-    std::thread::spawn(move || {
-        let mut control = None;
-        let mut audio_stop = Arc::new(AtomicBool::new(false));
-        let say = |text: String| *shared.status.lock().unwrap() = text;
-        for command in rx {
-            audio_stop.store(true, Relaxed);
-            if let Some(c) = control.take() {
-                if let Err(e) = engine::CaptureControl::stop(c) { say(format!("Stop failed: {e}")) } else { say(String::new()) }
-            }
-            shared.running.store(false, Relaxed);
-            if let Some(sources) = command {
-                audio_stop = Default::default();
-                shared.clip.store(false, Relaxed);
-                shared.record.store(false, Relaxed);
-                shared.frames.store(0, Relaxed);
-                *shared.queues.lock().unwrap() = sources.into_iter()
-                    .map(|s| audio::spawn(s, audio_stop.clone(), shared.status.clone())).collect();
-                match engine::start(shared.clone()) {
-                    Ok(c) => { control = Some(c); shared.running.store(true, Relaxed); say("Buffer on".into()) }
-                    Err(e) => { audio_stop.store(true, Relaxed); say(e.to_string()) }
-                }
-            }
-            shared.busy.store(false, Relaxed);
-        }
-    });
-    tx
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let on = self.shared.running.load(Relaxed);
-        egui::TopBottomPanel::top("nav").exact_height(46.0).show_separator_line(false)
-            .frame(egui::Frame::none().fill(Color32::BLACK).inner_margin(egui::Margin::symmetric(16.0, 9.0)))
-            .show(ctx, |ui| {
-                let drag = ui.interact(ui.max_rect(), ui.id().with("drag"), egui::Sense::drag());
-                if drag.drag_started() { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
-                ui.horizontal_centered(|ui| {
-                    ui.image((self.logo.id(), egui::vec2(24.0, 24.0)));
-                    ui.label(bold("Klip", 14.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(" ✕ ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
-                        if ui.button(" — ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
-                    });
+        if let Some(rgba) = self.session.as_ref().and_then(|s| s.frame.lock().unwrap().take()) {
+            let image = egui::ColorImage::from_rgba_unmultiplied([engine::W, engine::H], &rgba);
+            match &mut self.preview {
+                Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+                None => self.preview = Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR)),
+            }
+        }
+        let on = self.session.as_ref().is_some_and(|s| s.recording_buffer && s.alive.load(Relaxed));
+        let rec = self.shared.rec_from.load(Relaxed) != u64::MAX;
+        let base = egui::Frame::none().fill(Color32::from_rgba_unmultiplied(24, 20, 26, 185)).inner_margin(18.0);
+        egui::CentralPanel::default().frame(base).show(ctx, |ui| {
+            let bar = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(ui.available_width(), 32.0));
+            if ui.interact(bar, ui.id().with("drag"), egui::Sense::drag()).drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            ui.horizontal(|ui| {
+                ui.image((self.logo.id(), egui::vec2(28.0, 28.0)));
+                ui.label(RichText::new("Klip").size(20.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(" ✕ ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                    if ui.button(" — ").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(PAGE).inner_margin(22.0)).show(ctx, |ui| {
-            ui.columns(2, |col| {
-                    let ui = &mut col[0];
-                    egui::Frame::none().fill(INK).stroke(hairline()).rounding(18.0).inner_margin(20.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(bold(if on { "Ready to clip." } else { "Capture your moment." }, 28.0));
-                        let status = self.shared.status.lock().unwrap().clone();
-                        ui.label(RichText::new(status).color(MUTED));
-                        ui.add_space(12.0);
-                        let busy = self.shared.busy.load(Relaxed);
-                        if ui.add_enabled_ui(!busy, |ui| pill(ui, if on { "Turn off" } else { "Start buffer" })).inner { self.toggle() }
-                        if on {
-                            ui.add_space(8.0);
-                            let rec = self.shared.record.load(Relaxed);
-                            if pill(ui, if rec { "Stop & save" } else { "Record" }) { self.shared.record.store(!rec, Relaxed) }
-                            ui.label(RichText::new(format!("Frames captured: {}", self.shared.frames.load(Relaxed))).color(MUTED));
-                        }
+            ui.add_space(12.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(560.0);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(560.0, 315.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 16.0, Color32::from_black_alpha(130));
+                    if let Some(t) = &self.preview {
+                        egui::Image::new((t.id(), rect.size())).rounding(16.0).paint_at(ui, rect);
+                    } else {
+                        let msg = if self.per_app && self.window.is_none() { "Choose an app to preview" } else { "Waiting for video…" };
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(15.0), MUTED);
+                    }
+                    if rec { ui.painter().circle_filled(rect.left_top() + egui::vec2(18.0, 18.0), 7.0, ACCENT); }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, if on { "Turn off buffer" } else { "Start buffer" }, 180.0, !on) { self.restart(ctx, !on); }
+                        ui.add_enabled_ui(on, |ui| {
+                            if button(ui, if rec { "Stop and save" } else { "Record" }, 180.0, rec) { engine::toggle_record(&self.shared); }
+                            if button(ui, "Save clip", 180.0, on) { engine::save_clip(&self.shared); }
+                        });
                     });
-                    ui.add_space(14.0);
-                    card(ui, "Instant replay", |ui| {
-                        ui.add(egui::Slider::new(&mut self.seconds, 5..=engine::MAX_SECONDS).suffix(" seconds"));
-                        self.shared.seconds.store(self.seconds, Relaxed);
-                        ui.label("Hotkey: Ctrl + Alt + S");
-                        ui.add_space(8.0);
-                        if ui.add_enabled_ui(on, |ui| pill(ui, "Save clip")).inner { self.shared.clip.store(true, Relaxed) }
-                    });
-                    let ui = &mut col[1];
+                    let status = self.shared.status.lock().unwrap().clone();
+                    ui.label(RichText::new(status).color(MUTED));
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    let mut changed = false;
                     ui.add_enabled_ui(!on, |ui| {
-                        card(ui, "Audio", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.per_app, false, "All Windows audio");
-                                ui.selectable_value(&mut self.per_app, true, "Single app");
-                            });
+                        card(ui, |ui| {
+                            ui.label("Capture");
+                            if segmented(ui, &mut self.per_app, ["Full screen", "One app"]) {
+                                self.windows = windows_list::list();
+                                changed = true;
+                            }
                             if self.per_app {
-                                let text = self.app.as_ref().map_or("Choose app", |a| a.1.as_str()).to_owned();
-                                egui::ComboBox::from_id_salt("app").width(260.0).selected_text(text).show_ui(ui, |ui| {
-                                    for a in &self.apps { ui.selectable_value(&mut self.app, Some(a.clone()), format!("{} ({})", a.1, a.0)); }
-                                });
-                                if ui.button("Refresh list").clicked() { self.apps = apps(); self.app = None; }
+                                let text = self.window.as_ref().map_or("Choose app".to_string(), |w| w.title.clone());
+                                let combo = egui::ComboBox::from_id_salt("app").width(ui.available_width()).truncate().selected_text(text)
+                                    .show_ui(ui, |ui| for w in &self.windows {
+                                        changed |= ui.selectable_value(&mut self.window, Some(w.clone()), &w.title).changed();
+                                    });
+                                if combo.response.clicked() { self.windows = windows_list::list(); }
+                                ui.label(RichText::new("Records that window and only its sound.").color(MUTED).size(12.0));
                             }
                         });
-                        card(ui, "Microphone", |ui| {
-                            ui.checkbox(&mut self.mic_on, "Record mic");
-                            egui::ComboBox::from_id_salt("mic").width(260.0).selected_text(self.mic.clone()).show_ui(ui, |ui| {
-                                for m in &self.mics { ui.selectable_value(&mut self.mic, m.clone(), m); }
+                        card(ui, |ui| {
+                            ui.checkbox(&mut self.mic_on, "Record microphone");
+                            ui.add_enabled_ui(self.mic_on, |ui| {
+                                egui::ComboBox::from_id_salt("mic").width(ui.available_width()).truncate().selected_text(self.mic.clone())
+                                    .show_ui(ui, |ui| for m in &self.mics { ui.selectable_value(&mut self.mic, m.clone(), m); });
                             });
-                            if ui.button("Refresh devices").clicked() { self.mics = audio::microphones(); }
                         });
                     });
-                    ui.label(RichText::new("Encoder: NVIDIA (H.264, 60 fps, 20 Mbps)").color(MUTED));
+                    card(ui, |ui| {
+                        ui.label("Replay length");
+                        let mut s = self.shared.seconds.load(Relaxed);
+                        ui.add(egui::Slider::new(&mut s, 5..=engine::MAX_SECONDS).suffix(" s"));
+                        self.shared.seconds.store(s, Relaxed);
+                        ui.label(RichText::new("Save with Ctrl + Alt + S").color(MUTED).size(12.0));
+                    });
+                    if changed { self.restart(ctx, false); }
+                });
             });
         });
     }
@@ -238,7 +207,8 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([860.0, 560.0]).with_resizable(false).with_decorations(false)
+        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 470.0]).with_resizable(false)
+            .with_decorations(false).with_transparent(true)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("valid icon")),
         ..Default::default()
     };

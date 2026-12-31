@@ -5,18 +5,13 @@ edition = "2021"
 
 [dependencies]
 eframe = "0.29"
-windows-capture = "~1.4"
 wasapi = "=0.15.0"
 global-hotkey = "0.6"
-sysinfo = "0.32"
 raw-window-handle = "0.6"
 
 [build-dependencies]
 winresource = "0.1"
 
-[dependencies.windows]
-version = "0.58"
-features = ["Foundation", "Foundation_Collections", "Media_Editing", "Media_Core", "Media_Transcoding", "Media_MediaProperties", "Storage", "Storage_Streams"]
 
 [profile.release]
 lto = true

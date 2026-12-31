@@ -1,177 +1,184 @@
-use crate::audio::Queue;
-use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}, Arc, Mutex};
+use crate::audio::{self, Source};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed}, Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::{core::HSTRING, Foundation::TimeSpan, Media::Editing::*, Storage::*};
-pub use windows_capture::capture::CaptureControl;
-use windows_capture::{capture::{Context, GraphicsCaptureApiHandler}, encoder::*, frame::Frame, graphics_capture_api::InternalCaptureControl, monitor::Monitor, settings::*};
 
-type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const SEGMENT: Duration = Duration::from_secs(10);
+pub const W: usize = 480;
+pub const H: usize = 270;
 pub const MAX_SECONDS: u32 = 600;
+const NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Default)]
 pub struct Shared {
     pub status: Arc<Mutex<String>>,
     pub seconds: AtomicU32,
-    pub clip: AtomicBool,
-    pub record: AtomicBool,
-    pub running: AtomicBool,
-    pub busy: AtomicBool,
-    pub frames: AtomicU32,
-    pub queues: Mutex<Vec<Queue>>,
+    /// First segment of the running recording, or u64::MAX.
+    pub rec_from: AtomicU64,
 }
 
-pub struct Recorder {
-    shared: Arc<Shared>,
-    encoder: Option<VideoEncoder>,
-    size: (u32, u32),
-    dir: PathBuf,
-    done: Vec<PathBuf>,
-    index: u64,
-    started: Instant,
-    clock: Instant,
-    sent: u64,
-    rec_from: Option<usize>,
+impl Shared {
+    pub fn say(&self, s: impl Into<String>) { *self.status.lock().unwrap() = s.into(); }
 }
 
-impl Recorder {
-    fn open(&mut self) -> Res<()> {
-        self.index += 1;
-        self.encoder = Some(VideoEncoder::new(
-            VideoSettingsBuilder::new(self.size.0, self.size.1).sub_type(VideoSettingsSubType::H264).frame_rate(60).bitrate(20_000_000),
-            AudioSettingsBuilder::default(),
-            ContainerSettingsBuilder::default(),
-            self.dir.join(format!("{}.mp4", self.index)),
-        )?);
-        self.started = Instant::now();
-        Ok(())
-    }
+fn temp(name: &str) -> PathBuf { std::env::temp_dir().join(name) }
 
-    fn close(&mut self) -> Res<()> {
-        if let Some(e) = self.encoder.take() {
-            e.finish()?;
-            self.done.push(self.dir.join(format!("{}.mp4", self.index)));
-        }
-        // drop old segments unless fully recording
-        let keep = (MAX_SECONDS as u64 / SEGMENT.as_secs()) as usize + 2;
-        while self.rec_from.is_none() && self.done.len() > keep {
-            let _ = std::fs::remove_file(self.done.remove(0));
-        }
-        Ok(())
-    }
+fn ffmpeg() -> Command {
+    let exe = std::env::current_exe().ok().map(|p| p.with_file_name("ffmpeg.exe"));
+    let mut c = Command::new(exe.filter(|p| p.exists()).unwrap_or_else(|| "ffmpeg".into()));
+    c.creation_flags(NO_WINDOW);
+    c
+}
 
-    // join files; seconds = None means all
-    fn export(&self, files: Vec<PathBuf>, seconds: Option<u32>) {
-        // link first so pruning cannot delete them
-        let tmp = self.dir.join(format!("export{}", self.index));
-        let _ = std::fs::create_dir_all(&tmp);
-        let copies: Vec<PathBuf> = files.iter().filter_map(|f| {
-            let to = tmp.join(f.file_name()?);
-            std::fs::hard_link(f, &to).ok()?;
-            Some(to)
-        }).collect();
-        let status = self.shared.status.clone();
+/// Finished and in-progress segments, oldest first.
+fn segments() -> Vec<(u64, PathBuf)> {
+    let Ok(dir) = std::fs::read_dir(temp("klip-buffer")) else { return vec![] };
+    let mut v: Vec<_> = dir.flatten()
+        .filter_map(|e| Some((e.path().file_stem()?.to_str()?.parse().ok()?, e.path()))).collect();
+    v.sort();
+    v
+}
+
+pub struct Session {
+    child: Child,
+    stop: Arc<AtomicBool>,
+    pub frame: Arc<Mutex<Option<Vec<u8>>>>,
+    pub alive: Arc<AtomicBool>,
+    pub recording_buffer: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `sources` = None runs the preview only.
+pub fn start(window: Option<isize>, sources: Option<Vec<Source>>, shared: Arc<Shared>, ctx: eframe::egui::Context) -> Result<Session, String> {
+    let target = window.map_or("monitor_idx=0".to_string(), |h| format!("hwnd={h}"));
+    let capture = format!("gfxcapture={target}:max_framerate=60:width=1920:height=1080:resize_mode=scale_aspect");
+    let preview = format!("fps=15,hwdownload,format=bgra,scale={W}:{H},format=rgba[pv]");
+    let mut c = ffmpeg();
+    c.args(["-hide_banner", "-loglevel", "error"]);
+    if sources.is_some() {
+        c.args(["-thread_queue_size", "1024", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
+        let dir = temp("klip-buffer");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        c.arg("-filter_complex").arg(format!("{capture},fps=60,setpts=PTS-STARTPTS,split[v][p];[p]{preview}"));
+        c.args(["-map", "[v]", "-map", "0:a", "-c:v", "h264_nvenc", "-b:v", "20M", "-g", "60", "-forced-idr", "1",
+            "-c:a", "aac", "-b:a", "192k", "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts", "-reset_timestamps", "1"]);
+        c.arg(dir.join("%08d.ts"));
+    } else {
+        c.arg("-filter_complex").arg(format!("{capture},{preview}"));
+    }
+    c.args(["-map", "[pv]", "-f", "rawvideo", "pipe:1"]);
+    let log = std::fs::File::create(temp("klip-ffmpeg.log")).map_err(|e| e.to_string())?;
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).spawn()
+        .map_err(|e| format!("Cannot run ffmpeg.exe (keep it next to klip.exe): {e}"))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(AtomicBool::new(true));
+    let frame = Arc::new(Mutex::new(None));
+    let mut out = child.stdout.take().ok_or("no video pipe")?;
+    let (f, a, st) = (frame.clone(), alive.clone(), stop.clone());
+    let sh = shared.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0; W * H * 4];
+        while out.read_exact(&mut buf).is_ok() {
+            *f.lock().unwrap() = Some(buf.clone());
+            ctx.request_repaint();
+        }
+        a.store(false, Relaxed);
+        if !st.load(Relaxed) {
+            let log = std::fs::read_to_string(temp("klip-ffmpeg.log")).unwrap_or_default();
+            sh.say(format!("Capture stopped. {}", log.lines().last().unwrap_or("The window may be closed.")));
+        }
+        ctx.request_repaint();
+    });
+
+    let recording_buffer = sources.is_some();
+    if let Some(sources) = sources {
+        let mut pipe = child.stdin.take().ok_or("no audio pipe")?;
+        let queues: Vec<_> = sources.into_iter().map(|s| audio::spawn(s, stop.clone(), shared.status.clone())).collect();
+        let st = stop.clone();
         std::thread::spawn(move || {
-            *status.lock().unwrap() = "Saving...".into();
-            *status.lock().unwrap() = match stitch(&copies, seconds) {
-                Ok(name) => format!("Saved to Videos\\Klip: {name}"),
-                Err(e) => format!("Save failed: {e}"),
-            };
-            let _ = std::fs::remove_dir_all(tmp);
+            let (clock, mut sent, mut pruned) = (Instant::now(), 0u64, Instant::now());
+            while !st.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+                // 192000 bytes/s, held back 100 ms so the queues can fill
+                let due = (clock.elapsed().saturating_sub(Duration::from_millis(100)).as_secs_f64() * 48000.0) as u64 * 4;
+                let len = due.saturating_sub(sent) as usize;
+                let mut mix = vec![0i16; len / 2];
+                for q in &queues {
+                    let mut q = q.lock().unwrap();
+                    let n = len.min(q.len()) & !3;
+                    let bytes: Vec<u8> = q.drain(..n).collect();
+                    for (m, b) in mix.iter_mut().zip(bytes.chunks_exact(2)) {
+                        *m = m.saturating_add(i16::from_le_bytes([b[0], b[1]]));
+                    }
+                }
+                let bytes: Vec<u8> = mix.iter().flat_map(|s| s.to_le_bytes()).collect();
+                if pipe.write_all(&bytes).is_err() { break }
+                sent = due;
+                if pruned.elapsed() > Duration::from_secs(1) {
+                    pruned = Instant::now();
+                    let all = segments();
+                    let from = shared.rec_from.load(Relaxed);
+                    for (n, p) in all.iter().take(all.len().saturating_sub(MAX_SECONDS as usize + 5)) {
+                        if *n < from { let _ = std::fs::remove_file(p); }
+                    }
+                }
+            }
         });
     }
+    Ok(Session { child, stop, frame, alive, recording_buffer })
+}
 
-    fn mix_audio(&mut self, timestamp: i64) -> Res<()> {
-        // 192000 bytes/s, held back 100 ms so the queue can fill
-        let target = (self.clock.elapsed().saturating_sub(Duration::from_millis(100)).as_secs_f64() * 48000.0) as u64 * 4;
-        let len = target.saturating_sub(self.sent) as usize;
-        if len == 0 { return Ok(()) }
-        let mut mix = vec![0i16; len / 2];
-        for q in self.shared.queues.lock().unwrap().iter() {
-            let mut q = q.lock().unwrap();
-            let n = len.min(q.len()) & !3;
-            let bytes: Vec<u8> = q.drain(..n).collect();
-            for (m, b) in mix.iter_mut().zip(bytes.chunks_exact(2)) {
-                *m = m.saturating_add(i16::from_le_bytes([b[0], b[1]]));
-            }
+pub fn toggle_record(shared: &Arc<Shared>) {
+    let from = shared.rec_from.load(Relaxed);
+    if from == u64::MAX {
+        shared.rec_from.store(segments().last().map_or(0, |s| s.0), Relaxed);
+        shared.say("Recording");
+    } else {
+        // Link the files before releasing them to the pruner.
+        export(segments().into_iter().filter(|s| s.0 >= from).map(|s| s.1).collect(), shared);
+        shared.rec_from.store(u64::MAX, Relaxed);
+    }
+}
+
+pub fn save_clip(shared: &Arc<Shared>) {
+    let mut all = segments();
+    all.pop(); // still being written
+    let skip = all.len().saturating_sub(shared.seconds.load(Relaxed) as usize);
+    export(all.into_iter().skip(skip).map(|s| s.1).collect(), shared);
+}
+
+fn export(files: Vec<PathBuf>, shared: &Arc<Shared>) {
+    if files.is_empty() { return shared.say("Nothing to save yet") }
+    let stamp = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis());
+    let tmp = temp(&format!("klip-export-{stamp}"));
+    let _ = std::fs::create_dir_all(&tmp);
+    let mut list = String::new();
+    for f in &files {
+        let Some(name) = f.file_name() else { continue };
+        if std::fs::hard_link(f, tmp.join(name)).is_ok() {
+            list += &format!("file '{}'\n", name.to_string_lossy());
         }
-        let out: Vec<u8> = mix.iter().flat_map(|s| s.to_le_bytes()).collect();
-        self.sent = target;
-        if let Some(e) = self.encoder.as_mut() {
-            e.send_audio_buffer(&out, timestamp - (len as i64 * 10_000_000 / 192_000))?;
-        }
-        Ok(())
     }
-}
-
-fn stitch(files: &[PathBuf], seconds: Option<u32>) -> Res<String> {
-    let comp = MediaComposition::new()?;
-    let clips = comp.Clips()?;
-    let mut left = seconds.map_or(i64::MAX, |s| s as i64 * 10_000_000);
-    for path in files.iter().rev() {
-        if left <= 0 { break }
-        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_path()))?.get()?;
-        let clip = MediaClip::CreateFromFileAsync(&file)?.get()?;
-        let length = clip.OriginalDuration()?.Duration;
-        if length > left { clip.SetTrimTimeFromStart(TimeSpan { Duration: length - left })?; }
-        left -= length;
-        clips.InsertAt(0, &clip)?;
-    }
-    let dir = output_dir();
-    std::fs::create_dir_all(&dir)?;
-    let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(dir.as_path()))?.get()?;
-    let out = folder.CreateFileAsync(&HSTRING::from("klip.mp4"), CreationCollisionOption::GenerateUniqueName)?.get()?;
-    comp.RenderToFileWithTrimmingPreferenceAsync(&out, MediaTrimmingPreference::Precise)?.get()?;
-    Ok(out.Name()?.to_string())
-}
-
-fn output_dir() -> PathBuf {
-    Path::new(&std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("Videos").join("Klip")
-}
-
-impl GraphicsCaptureApiHandler for Recorder {
-    type Flags = (Arc<Shared>, (u32, u32));
-    type Error = Box<dyn std::error::Error + Send + Sync>;
-
-    fn new(ctx: Context<Self::Flags>) -> Res<Self> {
-        let (shared, size) = ctx.flags;
-        let dir = std::env::temp_dir().join("klip-buffer");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let now = Instant::now();
-        let mut r = Self { shared, encoder: None, size, dir, done: vec![], index: 0, started: now, clock: now, sent: 0, rec_from: None };
-        r.open()?;
-        Ok(r)
-    }
-
-    fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Res<()> {
-        let record = self.shared.record.load(Relaxed);
-        let clip = self.shared.clip.swap(false, Relaxed);
-        let rec_changed = record != self.rec_from.is_some();
-        if clip || rec_changed || self.started.elapsed() >= SEGMENT {
-            self.close()?;
-            if clip { self.export(self.done.clone(), Some(self.shared.seconds.load(Relaxed))); }
-            if rec_changed {
-                if record { self.rec_from = Some(self.done.len()); }
-                else if let Some(from) = self.rec_from.take() { self.export(self.done[from..].to_vec(), None); }
-            }
-            self.open()?;
-        }
-        let timestamp = frame.timespan().Duration;
-        self.mix_audio(timestamp)?;
-        self.shared.frames.fetch_add(1, Relaxed);
-        if let Some(e) = self.encoder.as_mut() { e.send_frame(frame)?; }
-        Ok(())
-    }
-}
-
-pub fn start(shared: Arc<Shared>) -> Res<CaptureControl<Recorder, Box<dyn std::error::Error + Send + Sync>>> {
-    if !Path::new(r"C:\Windows\System32\nvEncodeAPI64.dll").exists() {
-        return Err("NVIDIA GPU/driver (NVENC) not found".into());
-    }
-    let monitor = Monitor::primary()?;
-    let size = (monitor.width()?, monitor.height()?);
-    let settings = Settings::new(monitor, CursorCaptureSettings::Default, DrawBorderSettings::Default, ColorFormat::Rgba8, (shared, size));
-    Ok(Recorder::start_free_threaded(settings).map_err(|e| e.to_string())?)
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        shared.say("Saving…");
+        let dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("Videos").join("Klip");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(tmp.join("list.txt"), list);
+        let ok = ffmpeg().args(["-loglevel", "error", "-f", "concat", "-safe", "0", "-i"]).arg(tmp.join("list.txt"))
+            .args(["-c", "copy", "-movflags", "+faststart"]).arg(dir.join(format!("klip-{stamp}.mp4")))
+            .status().is_ok_and(|s| s.success());
+        shared.say(if ok { format!("Saved klip-{stamp}.mp4 to Videos\\Klip") } else { "Save failed".into() });
+        let _ = std::fs::remove_dir_all(tmp);
+    });
 }
